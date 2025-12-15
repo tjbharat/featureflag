@@ -1,0 +1,1530 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# -------------------------------------------------------------------------
+# Helper function – writes a file, creating parent directories as needed
+# -------------------------------------------------------------------------
+write_file() {
+    local path=$1
+    local content=$2
+    mkdir -p "$(dirname "$path")"
+    printf "%s" "$content" > "$path"
+}
+
+# -------------------------------------------------
+# Root folder name (inside the zip it will be "bucket")
+# -------------------------------------------------
+ROOT="bucket"
+
+# -------------------------------------------------
+# 1️⃣  ROOT‑LEVEL FILES
+# -------------------------------------------------
+write_file "$ROOT/settings.gradle.kts" '
+rootProject.name = "bucket"
+
+include("backend")
+include("frontend")
+include("client")
+'
+
+write_file "$ROOT/build.gradle.kts" '
+plugins {
+    // Common plugins / versions for all sub‑projects
+    id("org.springframework.boot") version "3.2.5" apply false
+    id("io.spring.dependency-management") version "1.1.5" apply false
+    kotlin("jvm") version "1.9.23" apply false
+    kotlin("plugin.spring") version "1.9.23" apply false
+
+    // Node/Angular support – only used by the "frontend" project
+    id("com.github.node-gradle.node") version "7.0.2" apply false
+}
+
+// Versions that are shared across modules
+extra["springBootVersion"] = "3.2.5"
+extra["javaVersion"] = JavaVersion.VERSION_21
+extra["postgresVersion"] = "42.7.2"
+extra["junitJupiterVersion"] = "5.10.2"
+'
+
+write_file "$ROOT/docker-compose.yml" '
+version: "3.9"
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: bucket
+      POSTGRES_USER: bucket_user
+      POSTGRES_PASSWORD: bucket_pass
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "bucket_user"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  bucket:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/bucket
+      SPRING_DATASOURCE_USERNAME: bucket_user
+      SPRING_DATASOURCE_PASSWORD: bucket_pass
+    ports:
+      - "8080:8080"
+
+volumes:
+  pgdata:
+'
+
+write_file "$ROOT/Dockerfile" '
+# ---------- Build stage ----------
+FROM eclipse-temurin:21-jdk-alpine AS build
+
+# Install Node (npm) – needed for Angular compilation
+RUN apk add --no-cache npm
+
+WORKDIR /app
+COPY . .
+
+# Build backend JAR and Angular UI (Angular output will be copied into Spring static resources)
+RUN ./gradlew clean bootJar :frontend:assemble
+
+# ---------- Runtime stage ----------
+FROM eclipse-temurin:21-jre-alpine
+VOLUME /tmp
+EXPOSE 8080
+
+COPY --from=build /app/backend/build/libs/*.jar app.jar
+ENTRYPOINT ["java","-jar","/app.jar"]
+'
+
+# -------------------------------------------------
+# 2️⃣  GRADLE WRAPPER (so you can run ./gradlew)
+# -------------------------------------------------
+WRAPPER_DIR="$ROOT/gradle/wrapper"
+mkdir -p "$WRAPPER_DIR"
+
+write_file "$ROOT/gradlew" '#!/usr/bin/env sh
+# -------------------------------------------------
+# Gradle wrapper script – generated manually for brevity
+# -------------------------------------------------
+export GRADLE_OPTS="-Dorg.gradle.daemon=false"
+DIR="$( cd "$( dirname "$0" )" && pwd )"
+exec "$DIR/gradle/wrapper/gradle-wrapper.jar" "$@"
+'
+
+write_file "$ROOT/gradlew.bat" '@echo off
+set DIR=%~dp0
+"%DIR%gradle\wrapper\gradle-wrapper.jar" %*
+'
+
+write_file "$ROOT/gradle/wrapper/gradle-wrapper.properties" '
+distributionBase=GRADLE_USER_HOME
+distributionPath=wrapper/dists
+distributionUrl=https\://services.gradle.org/distributions/gradle-8.8-bin.zip
+zipStoreBase=GRADLE_USER_HOME
+zipStorePath=wrapper/dists
+'
+
+write_file "$ROOT/gradle/wrapper/gradle-wrapper.jar" '' # empty placeholder; wrapper will download the real jar on first run
+
+chmod +x "$ROOT/gradlew"
+
+# -------------------------------------------------
+# 3️⃣  BACKEND MODULE
+# -------------------------------------------------
+write_file "$ROOT/backend/build.gradle.kts" '
+plugins {
+    id("org.springframework.boot")
+    id("io.spring.dependency-management")
+    kotlin("jvm")
+    kotlin("plugin.spring")
+    java
+}
+
+group = "com.example.bucket"
+version = "0.0.1-SNAPSHOT"
+java.sourceCompatibility = JavaVersion.VERSION_21
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation(platform("org.springframework.boot:spring-boot-dependencies:${property("springBootVersion")}"))
+
+    // Core
+    implementation("org.springframework.boot:spring-boot-starter-web")
+    implementation("org.springframework.boot:spring-boot-starter-data-jpa")
+    implementation("org.springframework.boot:spring-boot-starter-security")
+    implementation("org.springdoc:springdoc-openapi-starter-webmvc-ui:2.5.0")
+    implementation("org.jetbrains.kotlin:kotlin-reflect")
+    implementation("org.jetbrains.kotlin:kotlin-stdlib-jdk8")
+
+    // JWT support
+    implementation("io.jsonwebtoken:jjwt-api:0.12.5")
+    runtimeOnly("io.jsonwebtoken:jjwt-impl:0.12.5")
+    runtimeOnly("io.jsonwebtoken:jjwt-jackson:0.12.5")
+
+    // PostgreSQL driver
+    runtimeOnly("org.postgresql:postgresql:${property("postgresVersion")}")
+
+    // Test
+    testImplementation("org.springframework.boot:spring-boot-starter-test")
+    testImplementation("org.junit.jupiter:junit-jupiter:${property("junitJupiterVersion")}")
+}
+
+tasks.withType<Test> {
+    useJUnitPlatform()
+}
+'
+
+write_file "$ROOT/backend/src/main/kotlin/com/example/bucket/BucketApplication.kt" '
+package com.example.bucket
+
+import org.springframework.boot.autoconfigure.SpringBootApplication
+import org.springframework.boot.runApplication
+
+@SpringBootApplication
+class BucketApplication
+
+fun main(args: Array<String>) {
+    runApplication<BucketApplication>(*args)
+}
+'
+
+write_file "$ROOT/backend/src/main/kotlin/com/example/bucket/domain/Flag.kt" '
+package com.example.bucket.domain
+
+import jakarta.persistence.*
+import java.time.OffsetDateTime
+import java.util.*
+
+@Entity
+@Table(name = "flags")
+data class Flag(
+    @Id @GeneratedValue(strategy = GenerationType.AUTO)
+    val id: UUID = UUID.randomUUID(),
+
+    @Column(unique = true, nullable = false)
+    var name: String,
+
+    var description: String? = null,
+
+    var enabled: Boolean = false,
+
+    /**
+     * Percentage rollout (0..100). Null = no percentage rollout.
+     */
+    var rolloutPercentage: Int? = null,
+
+    /**
+     * Simple allow‑list of user‑ids.
+     */
+    @ElementCollection(fetch = FetchType.EAGER)
+    @CollectionTable(name = "flag_target_users", joinColumns = [JoinColumn(name = "flag_id")])
+    @Column(name = "user_id")
+    var targetedUserIds: Set<String> = emptySet(),
+
+    var createdAt: OffsetDateTime = OffsetDateTime.now(),
+
+    var updatedAt: OffsetDateTime = OffsetDateTime.now()
+) {
+    @PreUpdate
+    fun preUpdate() {
+        updatedAt = OffsetDateTime.now()
+    }
+}
+'
+
+write_file "$ROOT/backend/src/main/kotlin/com/example/bucket/repository/FlagRepository.kt" '
+package com.example.bucket.repository
+
+import com.example.bucket.domain.Flag
+import org.springframework.data.jpa.repository.JpaRepository
+import java.util.*
+
+interface FlagRepository : JpaRepository<Flag, UUID> {
+    fun findByName(name: String): Optional<Flag>
+}
+'
+
+write_file "$ROOT/backend/src/main/kotlin/com/example/bucket/service/FlagService.kt" '
+package com.example.bucket.service
+
+import com.example.bucket.domain.Flag
+import com.example.bucket.repository.FlagRepository
+import org.springframework.stereotype.Service
+import java.math.BigInteger
+import java.security.MessageDigest
+import java.util.*
+
+@Service
+class FlagService(private val flagRepo: FlagRepository) {
+
+    /** Evaluate a flag for a given (optional) userId. */
+    fun isEnabled(name: String, userId: String? = null): Boolean {
+        val flag = flagRepo.findByName(name).orElseThrow {
+            IllegalArgumentException("Flag $name not found")
+        }
+
+        if (!flag.enabled) return false
+
+        // 1️⃣ targeted users win
+        if (userId != null && flag.targetedUserIds.contains(userId)) return true
+
+        // 2️⃣ percentage rollout – deterministic hash
+        val rollout = flag.rolloutPercentage
+        if (rollout != null && rollout > 0 && userId != null) {
+            val bucket = deterministicBucket(flag.id.toString(), userId)
+            if (bucket < rollout) return true
+        }
+
+        // 3️⃣ if no targeting & no rollout, the global enabled flag decides
+        return flag.rolloutPercentage == null && flag.targetedUserIds.isEmpty()
+    }
+
+    private fun deterministicBucket(flagId: String, userId: String): Int {
+        val md = MessageDigest.getInstance("MD5")
+        md.update(flagId.toByteArray())
+        md.update(userId.toByteArray())
+        val digest = md.digest()
+        // first 4 bytes → int → modulo 100
+        val asInt = BigInteger(1, digest.sliceArray(0..3)).toInt()
+        return Math.floorMod(asInt, 100)
+    }
+
+    // -----------------------------------------------------------------
+    // CRUD helpers used by the REST controller
+    // -----------------------------------------------------------------
+    fun listAll(): List<Flag> = flagRepo.findAll()
+    fun get(id: UUID): Flag = flagRepo.findById(id).orElseThrow()
+    fun create(flag: Flag): Flag = flagRepo.save(flag)
+    fun update(id: UUID, update: Flag): Flag {
+        val existing = get(id)
+        existing.apply {
+            name = update.name
+            description = update.description
+            enabled = update.enabled
+            rolloutPercentage = update.rolloutPercentage
+            targetedUserIds = update.targetedUserIds
+        }
+        return flagRepo.save(existing)
+    }
+
+    fun delete(id: UUID) = flagRepo.deleteById(id)
+}
+'
+
+write_file "$ROOT/backend/src/main/kotlin/com/example/bucket/web/FlagController.kt" '
+package com.example.bucket.web
+
+import com.example.bucket.domain.Flag
+import com.example.bucket.service.FlagService
+import jakarta.validation.Valid
+import jakarta.validation.constraints.Max
+import jakarta.validation.constraints.Min
+import org.springframework.http.HttpStatus
+import org.springframework.security.access.prepost.PreAuthorize
+import org.springframework.validation.annotation.Validated
+import org.springframework.web.bind.annotation.*
+import java.util.*
+
+@RestController
+@RequestMapping("/api/flags")
+@Validated
+class FlagController(private val flagService: FlagService) {
+
+    /** --------------------------- ADMIN ENDPOINTS --------------------------- */
+    @GetMapping
+    @PreAuthorize("hasAuthority(\'SCOPE_admin\')")
+    fun list() = flagService.listAll()
+
+    @PostMapping
+    @ResponseStatus(HttpStatus.CREATED)
+    @PreAuthorize("hasAuthority(\'SCOPE_admin\')")
+    fun create(@Valid @RequestBody dto: FlagDto) = flagService.create(dto.toEntity())
+
+    @PutMapping("/{id}")
+    @PreAuthorize("hasAuthority(\'SCOPE_admin\')")
+    fun update(@PathVariable id: UUID, @Valid @RequestBody dto: FlagDto) =
+        flagService.update(id, dto.toEntity())
+
+    @DeleteMapping("/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @PreAuthorize("hasAuthority(\'SCOPE_admin\')")
+    fun delete(@PathVariable id: UUID) = flagService.delete(id)
+
+    /** --------------------------- CLIENT EVALUATION --------------------------- */
+    @GetMapping("/eval")
+    fun evaluate(
+        @RequestParam name: String,
+        @RequestParam(required = false) userId: String?
+    ): EvalResponse {
+        val enabled = flagService.isEnabled(name, userId)
+        return EvalResponse(name, enabled)
+    }
+
+    /** --------------------------- DTOs ----------------------------------- */
+    data class FlagDto(
+        val name: String,
+        val description: String? = null,
+        val enabled: Boolean = false,
+        @field:Min(0) @field:Max(100)
+        val rolloutPercentage: Int? = null,
+        val targetedUserIds: Set<String> = emptySet()
+    ) {
+        fun toEntity(): Flag = Flag(
+            name = name,
+            description = description,
+            enabled = enabled,
+            rolloutPercentage = rolloutPercentage,
+            targetedUserIds = targetedUserIds
+        )
+    }
+
+    data class EvalResponse(val name: String, val enabled: Boolean)
+}
+'
+
+write_file "$ROOT/backend/src/main/kotlin/com/example/bucket/config/SecurityConfig.kt" '
+package com.example.bucket.config
+
+import io.jsonwebtoken.Jwts
+import io.jsonwebtoken.security.Keys
+import org.springframework.context.annotation.Bean
+import org.springframework.context.annotation.Configuration
+import org.springframework.http.HttpMethod
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken
+import org.springframework.security.config.Customizer
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity
+import org.springframework.security.config.annotation.web.builders.HttpSecurity
+import org.springframework.security.core.authority.SimpleGrantedAuthority
+import org.springframework.security.web.SecurityFilterChain
+import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter
+import java.nio.charset.StandardCharsets
+import java.util.*
+
+@Configuration
+@EnableMethodSecurity
+class SecurityConfig {
+
+    // -----------------------------------------------------------------
+    // For a demo we keep a static secret.  Replace with a vault‑backed secret
+    // in production.
+    // -----------------------------------------------------------------
+    private val secret = "bucket-secret-which-should-be-256bits-long-0123456789ab".toByteArray(
+        StandardCharsets.UTF_8
+    )
+    private val key = Keys.hmacShaKeyFor(secret)
+
+    @Bean
+    fun securityFilterChain(http: HttpSecurity): SecurityFilterChain {
+        http
+            .csrf { it.disable() }
+            .authorizeHttpRequests {
+                it.requestMatchers(HttpMethod.POST, "/api/auth/**").permitAll()
+                    .anyRequest().authenticated()
+            }
+            .addFilterBefore(jwtFilter(), UsernamePasswordAuthenticationFilter::class.java)
+            .httpBasic(Customizer.withDefaults())
+        return http.build()
+    }
+
+    /** Small filter that extracts a JWT from the Authorization header */
+    @Bean
+    fun jwtFilter() = object : UsernamePasswordAuthenticationFilter() {
+        init {
+            // we are not using the default login URL, just repurposing the filter
+            setFilterProcessesUrl("/api/auth/login")
+        }
+
+        override fun doFilterInternal(
+            request: jakarta.servlet.http.HttpServletRequest,
+            response: jakarta.servlet.http.HttpServletResponse,
+            chain: jakarta.servlet.FilterChain
+        ) {
+            val header = request.getHeader("Authorization")
+            if (header != null && header.startsWith("Bearer ")) {
+                val token = header.substring(7)
+                try {
+                    val claims = Jwts.parserBuilder().setSigningKey(key).build()
+                        .parseClaimsJws(token).body
+
+                    val scopes = (claims["scopes"] as? String ?: "")
+                        .split(" ")
+                        .filter { it.isNotBlank() }
+                        .map { SimpleGrantedAuthority("SCOPE_$it") }
+
+                    val auth = UsernamePasswordAuthenticationToken(
+                        claims.subject,
+                        null,
+                        scopes
+                    )
+                    org.springframework.security.core.context.SecurityContextHolder.getContext()
+                        .authentication = auth
+                } catch (ex: Exception) {
+                    // Invalid token → remain unauthenticated
+                }
+            }
+            chain.doFilter(request, response)
+        }
+    }
+
+    /** Helper used by AuthController to generate JWTs */
+    fun generateToken(username: String, scopes: List<String>, ttlMinutes: Long = 60): String {
+        val now = Date()
+        val expiry = Date(now.time + ttlMinutes * 60_000)
+        return Jwts.builder()
+            .setSubject(username)
+            .claim("scopes", scopes.joinToString(" "))
+            .setIssuedAt(now)
+            .setExpiration(expiry)
+            .signWith(key)
+            .compact()
+    }
+}
+'
+
+write_file "$ROOT/backend/src/main/kotlin/com/example/bucket/web/AuthController.kt" '
+package com.example.bucket.web
+
+import com.example.bucket.config.SecurityConfig
+import jakarta.validation.constraints.NotBlank
+import jakarta.validation.constraints.Size
+import org.springframework.http.ResponseEntity
+import org.springframework.validation.annotation.Validated
+import org.springframework.web.bind.annotation.*
+
+@RestController
+@RequestMapping("/api/auth")
+@Validated
+class AuthController(private val securityConfig: SecurityConfig) {
+
+    /**
+     * Very simple hard‑coded user store for the demo.
+     * In a real system plug in LDAP / OIDC / DB‑backed users.
+     */
+    private val users = mapOf(
+        "admin" to Pair("adminpwd", listOf("admin")),
+        "frontend" to Pair("frontendpwd", listOf("frontend"))
+    )
+
+    @PostMapping("/token")
+    fun token(@Valid @RequestBody req: TokenRequest): ResponseEntity<TokenResponse> {
+        val (pwd, scopes) = users[req.username] ?: return ResponseEntity.status(401).build()
+        if (pwd != req.password) return ResponseEntity.status(401).build()
+        val token = securityConfig.generateToken(req.username, scopes)
+        return ResponseEntity.ok(TokenResponse(token))
+    }
+
+    data class TokenRequest(
+        @field:NotBlank val username: String,
+        @field:NotBlank @field:Size(min = 4) val password: String
+    )
+
+    data class TokenResponse(val token: String)
+}
+'
+
+write_file "$ROOT/backend/src/main/resources/application.yml" '
+spring:
+  datasource:
+    url: jdbc:postgresql://localhost:5432/bucket
+    username: bucket_user
+    password: bucket_pass
+    driver-class-name: org.postgresql.Driver
+  jpa:
+    hibernate:
+      ddl-auto: update
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+  profiles:
+    active: dev
+
+server:
+  port: 8080
+
+logging:
+  level:
+    root: INFO
+    org.hibernate.SQL: DEBUG
+    org.hibernate.type.descriptor.sql.BasicBinder: TRACE
+'
+
+# -------------------------------------------------
+# 4️⃣  FRONTEND MODULE (Angular)
+# -------------------------------------------------
+write_file "$ROOT/frontend/build.gradle.kts" '
+plugins {
+    id("com.github.node-gradle.node") version "7.0.2"
+}
+
+node {
+    version.set("20.13.0")
+    npmVersion.set("10.8.0")
+    download.set(true)
+    nodeProjectDir.set(file("${project.projectDir}"))
+}
+
+/**
+ * Run `npm ci` (clean install) → then run Angular prod build.
+ * The output path is set to the Spring Boot static‑resource directory
+ * (../backend/src/main/resources/static) so the JAR serves the UI automatically.
+ */
+val npmInstall by tasks.registering(NpmTask::class) {
+    args.set(listOf("ci"))
+    inputs.file("package-lock.json")
+    outputs.dir("node_modules")
+}
+
+val ngBuild by tasks.registering(NpmTask::class) {
+    dependsOn(npmInstall)
+    args.set(listOf("run", "build", "--", "--output-path=../backend/src/main/resources/static"))
+    inputs.dir("src")
+    outputs.dir("../backend/src/main/resources/static")
+}
+
+tasks.named("assemble") {
+    dependsOn(ngBuild)
+}
+'
+
+# The Angular source tree will be generated with `ng new`.  Below we
+# create only the files that differ from the default template.
+# The rest (package.json, tsconfig, etc.) are left untouched – they are
+# generated automatically when you run the script for the first time (`npm ci`).
+
+# Angular core files (app module, routing, components, services, guards, etc.)
+write_file "$ROOT/frontend/src/app/app.module.ts" '
+import { NgModule } from "@angular/core";
+import { BrowserModule } from "@angular/platform-browser";
+import { HttpClientModule, HTTP_INTERCEPTORS } from "@angular/common/http";
+import { ReactiveFormsModule, FormsModule } from "@angular/forms";
+import { RouterModule, Routes } from "@angular/router";
+
+import { BrowserAnimationsModule } from "@angular/platform-browser/animations";
+import { MatToolbarModule } from "@angular/material/toolbar";
+import { MatTableModule } from "@angular/material/table";
+import { MatButtonModule } from "@angular/material/button";
+import { MatIconModule } from "@angular/material/icon";
+import { MatDialogModule } from "@angular/material/dialog";
+import { MatInputModule } from "@angular/material/input";
+import { MatSlideToggleModule } from "@angular/material/slide-toggle";
+import { MatSnackBarModule } from "@angular/material/snack-bar";
+import { MatSelectModule } from "@angular/material/select";
+import { MatCardModule } from "@angular/material/card";
+
+import { AppComponent } from "./app.component";
+import { FlagListComponent } from "./components/flag-list/flag-list.component";
+import { FlagEditComponent } from "./components/flag-edit/flag-edit.component";
+import { FlagEvalComponent } from "./components/flag-eval/flag-eval.component";
+import { LoginComponent } from "./pages/login/login.component";
+import { DashboardComponent } from "./pages/dashboard/dashboard.component";
+import { AuthInterceptor } from "./interceptors/auth.interceptor";
+import { AuthGuard } from "./guards/auth.guard";
+
+const routes: Routes = [
+  { path: "login", component: LoginComponent },
+  {
+    path: "",
+    component: DashboardComponent,
+    canActivate: [AuthGuard],
+    children: [
+      { path: "flags", component: FlagListComponent },
+      { path: "flags/new", component: FlagEditComponent },
+      { path: "flags/:id/edit", component: FlagEditComponent },
+      { path: "evaluate", component: FlagEvalComponent },
+      { path: "", redirectTo: "flags", pathMatch: "full" }
+    ]
+  },
+  { path: "**", redirectTo: "" }
+];
+
+@NgModule({
+  declarations: [
+    AppComponent,
+    FlagListComponent,
+    FlagEditComponent,
+    FlagEvalComponent,
+    LoginComponent,
+    DashboardComponent
+  ],
+  imports: [
+    BrowserModule,
+    HttpClientModule,
+    ReactiveFormsModule,
+    FormsModule,
+    RouterModule.forRoot(routes),
+
+    BrowserAnimationsModule,
+    MatToolbarModule,
+    MatTableModule,
+    MatButtonModule,
+    MatIconModule,
+    MatDialogModule,
+    MatInputModule,
+    MatSlideToggleModule,
+    MatSnackBarModule,
+    MatSelectModule,
+    MatCardModule
+  ],
+  providers: [
+    AuthGuard,
+    {
+      provide: HTTP_INTERCEPTORS,
+      useClass: AuthInterceptor,
+      multi: true
+    }
+  ],
+  bootstrap: [AppComponent]
+})
+export class AppModule {}
+'
+
+write_file "$ROOT/frontend/src/app/interceptors/auth.interceptor.ts" '
+import { Injectable } from "@angular/core";
+import {
+  HttpEvent,
+  HttpHandler,
+  HttpInterceptor,
+  HttpRequest
+} from "@angular/common/http";
+import { Observable } from "rxjs";
+
+@Injectable()
+export class AuthInterceptor implements HttpInterceptor {
+  intercept(req: HttpRequest<any>, next: HttpHandler): Observable<HttpEvent<any>> {
+    const token = localStorage.getItem("bucket-token");
+    if (token) {
+      const cloned = req.clone({
+        setHeaders: {
+          Authorization: `Bearer ${token}`
+        }
+      });
+      return next.handle(cloned);
+    }
+    return next.handle(req);
+  }
+}
+'
+
+write_file "$ROOT/frontend/src/app/guards/auth.guard.ts" '
+import { Injectable } from "@angular/core";
+import {
+  CanActivate,
+  Router,
+  ActivatedRouteSnapshot,
+  RouterStateSnapshot
+} from "@angular/router";
+
+@Injectable()
+export class AuthGuard implements CanActivate {
+  constructor(private router: Router) {}
+
+  canActivate(
+    next: ActivatedRouteSnapshot,
+    state: RouterStateSnapshot
+  ): boolean {
+    const token = localStorage.getItem("bucket-token");
+    if (token) {
+      return true;
+    }
+    this.router.navigate(["/login"]);
+    return false;
+  }
+}
+'
+
+write_file "$ROOT/frontend/src/app/services/api.service.ts" '
+import { Injectable } from "@angular/core";
+import { HttpClient } from "@angular/common/http";
+import { Observable, tap } from "rxjs";
+
+export interface TokenResponse {
+  token: string;
+}
+
+@Injectable({
+  providedIn: "root"
+})
+export class ApiService {
+  private base = "/api";
+
+  constructor(private http: HttpClient) {}
+
+  login(username: string, password: string): Observable<TokenResponse> {
+    return this.http
+      .post<TokenResponse>(`${this.base}/auth/token`, { username, password })
+      .pipe(tap(res => localStorage.setItem("bucket-token", res.token)));
+  }
+
+  logout() {
+    localStorage.removeItem("bucket-token");
+  }
+
+  url(path: string): string {
+    return `${this.base}${path}`;
+  }
+}
+'
+
+write_file "$ROOT/frontend/src/app/services/flag.service.ts" '
+import { Injectable } from "@angular/core";
+import { HttpClient } from "@angular/common/http";
+import { Observable } from "rxjs";
+
+export interface Flag {
+  id?: string;
+  name: string;
+  description?: string;
+  enabled: boolean;
+  rolloutPercentage?: number | null;
+  targetedUserIds: string[];
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface EvalResponse {
+  name: string;
+  enabled: boolean;
+}
+
+@Injectable({
+  providedIn: "root"
+})
+export class FlagService {
+  private base = "/api/flags";
+
+  constructor(private http: HttpClient) {}
+
+  list(): Observable<Flag[]> {
+    return this.http.get<Flag[]>(this.base);
+  }
+
+  get(id: string): Observable<Flag> {
+    return this.http.get<Flag>(`${this.base}/${id}`);
+  }
+
+  create(flag: Flag): Observable<Flag> {
+    return this.http.post<Flag>(this.base, flag);
+  }
+
+  update(flag: Flag): Observable<Flag> {
+    return this.http.put<Flag>(`${this.base}/${flag.id}`, flag);
+  }
+
+  delete(id: string): Observable<void> {
+    return this.http.delete<void>(`${this.base}/${id}`);
+  }
+
+  evaluate(name: string, userId?: string): Observable<EvalResponse> {
+    const params: any = { name };
+    if (userId) params.userId = userId;
+    return this.http.get<EvalResponse>(`${this.base}/eval`, { params });
+  }
+}
+'
+
+# Flag‑list component
+write_file "$ROOT/frontend/src/app/components/flag-list/flag-list.component.ts" '
+import { Component, OnInit } from "@angular/core";
+import { Flag, FlagService } from "../../services/flag.service";
+import { MatSnackBar } from "@angular/material/snack-bar";
+import { Router } from "@angular/router";
+
+@Component({
+  selector: "app-flag-list",
+  templateUrl: "./flag-list.component.html",
+  styleUrls: ["./flag-list.component.scss"]
+})
+export class FlagListComponent implements OnInit {
+  displayedColumns = [
+    "name",
+    "enabled",
+    "rollout",
+    "targets",
+    "actions"
+  ];
+  flags: Flag[] = [];
+
+  constructor(
+    private flagSrv: FlagService,
+    private snack: MatSnackBar,
+    private router: Router
+  ) {}
+
+  ngOnInit(): void {
+    this.load();
+  }
+
+  load() {
+    this.flagSrv.list().subscribe({
+      next: data => (this.flags = data),
+      error: () =>
+        this.snack.open("Failed to load flags", "Close", { duration: 3000 })
+    });
+  }
+
+  delete(flag: Flag) {
+    if (!confirm(`Delete flag "${flag.name}"?`)) return;
+    this.flagSrv.delete(flag.id!).subscribe({
+      next: () => {
+        this.snack.open(`Deleted ${flag.name}`, "Close", { duration: 2000 });
+        this.load();
+      },
+      error: () =>
+        this.snack.open("Delete failed", "Close", { duration: 3000 })
+    });
+  }
+
+  toggle(flag: Flag) {
+    const updated = { ...flag, enabled: !flag.enabled };
+    this.flagSrv.update(updated).subscribe({
+      next: () => this.load(),
+      error: () => this.snack.open("Toggle failed", "Close", { duration: 3000 })
+    });
+  }
+
+  edit(flag: Flag) {
+    this.router.navigate(["/flags", flag.id, "edit"]);
+  }
+
+  create() {
+    this.router.navigate(["/flags", "new"]);
+  }
+}
+'
+
+write_file "$ROOT/frontend/src/app/components/flag-list/flag-list.component.html" '
+<mat-toolbar color="primary">
+  <span>Bucket – Feature Flags</span>
+  <span class="spacer"></span>
+  <button mat-icon-button (click)="create()">
+    <mat-icon>add</mat-icon>
+  </button>
+</mat-toolbar>
+
+<table mat-table [dataSource]="flags" class="mat-elevation-z8">
+
+  <!-- Name -->
+  <ng-container matColumnDef="name">
+    <th mat-header-cell *matHeaderCellDef>Name</th>
+    <td mat-cell *matCellDef="let f">{{f.name}}</td>
+  </ng-container>
+
+  <!-- Enabled -->
+  <ng-container matColumnDef="enabled">
+    <th mat-header-cell *matHeaderCellDef>Enabled</th>
+    <td mat-cell *matCellDef="let f">
+      <mat-slide-toggle
+        [(ngModel)]="f.enabled"
+        (change)="toggle(f)">
+      </mat-slide-toggle>
+    </td>
+  </ng-container>
+
+  <!-- Rollout -->
+  <ng-container matColumnDef="rollout">
+    <th mat-header-cell *matHeaderCellDef>Rollout %</th>
+    <td mat-cell *matCellDef="let f">
+      {{f.rolloutPercentage ?? "-"}}
+    </td>
+  </ng-container>
+
+  <!-- Targets -->
+  <ng-container matColumnDef="targets">
+    <th mat-header-cell *matHeaderCellDef>Targeted Users</th>
+    <td mat-cell *matCellDef="let f">
+      {{f.targetedUserIds?.length || 0}}
+    </td>
+  </ng-container>
+
+  <!-- Actions -->
+  <ng-container matColumnDef="actions">
+    <th mat-header-cell *matHeaderCellDef>Actions</th>
+    <td mat-cell *matCellDef="let f">
+      <button mat-icon-button (click)="edit(f)">
+        <mat-icon>edit</mat-icon>
+      </button>
+      <button mat-icon-button color="warn" (click)="delete(f)">
+        <mat-icon>delete</mat-icon>
+      </button>
+    </td>
+  </ng-container>
+
+  <tr mat-header-row *matHeaderRowDef="displayedColumns"></tr>
+  <tr mat-row *matRowDef="let row; columns: displayedColumns;"></tr>
+</table>
+'
+
+# Flag‑edit component
+write_file "$ROOT/frontend/src/app/components/flag-edit/flag-edit.component.ts" '
+import { Component, OnInit } from "@angular/core";
+import { FormBuilder, Validators, FormArray } from "@angular/forms";
+import { FlagService, Flag } from "../../services/flag.service";
+import { ActivatedRoute, Router } from "@angular/router";
+import { MatSnackBar } from "@angular/material/snack-bar";
+
+@Component({
+  selector: "app-flag-edit",
+  templateUrl: "./flag-edit.component.html",
+  styleUrls: ["./flag-edit.component.scss"]
+})
+export class FlagEditComponent implements OnInit {
+  isEdit = false;
+  flagId?: string;
+
+  form = this.fb.group({
+    name: ["", [Validators.required]],
+    description: [""],
+    enabled: [false],
+    rolloutPercentage: [null, [Validators.min(0), Validators.max(100)]],
+    targetedUserIds: this.fb.array([])
+  });
+
+  get targetedUserIds() {
+    return this.form.get("targetedUserIds") as FormArray;
+  }
+
+  constructor(
+    private fb: FormBuilder,
+    private flagSrv: FlagService,
+    private route: ActivatedRoute,
+    private router: Router,
+    private snack: MatSnackBar
+  ) {}
+
+  ngOnInit(): void {
+    this.flagId = this.route.snapshot.paramMap.get("id") ?? undefined;
+    this.isEdit = !!this.flagId;
+
+    if (this.isEdit && this.flagId) {
+      this.flagSrv.get(this.flagId).subscribe(flag => this.patch(flag));
+    }
+  }
+
+  private patch(flag: Flag) {
+    this.form.patchValue({
+      name: flag.name,
+      description: flag.description,
+      enabled: flag.enabled,
+      rolloutPercentage: flag.rolloutPercentage
+    });
+    this.targetedUserIds.clear();
+    flag.targetedUserIds?.forEach(uid =>
+      this.targetedUserIds.push(this.fb.control(uid, Validators.required))
+    );
+  }
+
+  addTarget() {
+    this.targetedUserIds.push(this.fb.control("", Validators.required));
+  }
+
+  removeTarget(idx: number) {
+    this.targetedUserIds.removeAt(idx);
+  }
+
+  submit() {
+    if (this.form.invalid) return;
+
+    const payload: Flag = {
+      ...this.form.value,
+      id: this.flagId
+    };
+
+    const request = this.isEdit && this.flagId
+      ? this.flagSrv.update(payload)
+      : this.flagSrv.create(payload);
+
+    request.subscribe({
+      next: () => {
+        this.snack.open("Saved", "Close", { duration: 2000 });
+        this.router.navigate(["/"]);
+      },
+      error: () => this.snack.open("Save failed", "Close", { duration: 3000 })
+    });
+  }
+}
+'
+
+write_file "$ROOT/frontend/src/app/components/flag-edit/flag-edit.component.html" '
+<mat-card>
+  <h2>{{ isEdit ? "Edit" : "Create" }} Flag</h2>
+
+  <form [formGroup]="form" (ngSubmit)="submit()">
+    <mat-form-field appearance="fill" class="full">
+      <mat-label>Name</mat-label>
+      <input matInput formControlName="name" required />
+    </mat-form-field>
+
+    <mat-form-field appearance="fill" class="full">
+      <mat-label>Description</mat-label>
+      <textarea matInput formControlName="description"></textarea>
+    </mat-form-field>
+
+    <mat-slide-toggle formControlName="enabled">Enabled</mat-slide-toggle>
+
+    <mat-form-field appearance="fill" class="full">
+      <mat-label>Rollout Percentage (0‑100)</mat-label>
+      <input
+        matInput
+        type="number"
+        formControlName="rolloutPercentage"
+        placeholder="Leave blank for no rollout"
+      />
+    </mat-form-field>
+
+    <h3>Targeted User IDs (allow‑list)</h3>
+    <div formArrayName="targetedUserIds">
+      <div *ngFor="let ctrl of targetedUserIds.controls; let i = index" class="row">
+        <mat-form-field appearance="fill" class="full">
+          <mat-label>User ID #{{ i + 1 }}</mat-label>
+          <input matInput [formControl]="ctrl" />
+        </mat-form-field>
+        <button mat-icon-button color="warn" (click)="removeTarget(i)">
+          <mat-icon>delete</mat-icon>
+        </button>
+      </div>
+    </div>
+
+    <button mat-button type="button" (click)="addTarget()">
+      <mat-icon>add</mat-icon> Add User ID
+    </button>
+
+    <div class="actions">
+      <button mat-raised-button color="primary" type="submit">
+        {{ isEdit ? "Update" : "Create" }}
+      </button>
+      <button mat-button type="button" (click)="router.navigate([\'/\'])">Cancel</button>
+    </div>
+  </form>
+</mat-card>
+'
+
+# Flag‑eval component
+write_file "$ROOT/frontend/src/app/components/flag-eval/flag-eval.component.ts" '
+import { Component } from "@angular/core";
+import { FlagService } from "../../services/flag.service";
+import { FormBuilder, Validators } from "@angular/forms";
+
+@Component({
+  selector: "app-flag-eval",
+  templateUrl: "./flag-eval.component.html",
+  styleUrls: ["./flag-eval.component.scss"]
+})
+export class FlagEvalComponent {
+  result?: boolean;
+
+  evalForm = this.fb.group({
+    name: ["", Validators.required],
+    userId: [""]
+  });
+
+  constructor(private flagSrv: FlagService, private fb: FormBuilder) {}
+
+  evaluate() {
+    const { name, userId } = this.evalForm.value;
+    this.flagSrv.evaluate(name!, userId || undefined).subscribe(r => {
+      this.result = r.enabled;
+    });
+  }
+}
+'
+
+write_file "$ROOT/frontend/src/app/components/flag-eval/flag-eval.component.html" '
+<mat-card>
+  <h2>Evaluate a Flag</h2>
+
+  <form [formGroup]="evalForm" (ngSubmit)="evaluate()">
+    <mat-form-field appearance="fill" class="full">
+      <mat-label>Flag name</mat-label>
+      <input matInput formControlName="name" required />
+    </mat-form-field>
+
+    <mat-form-field appearance="fill" class="full">
+      <mat-label>User ID (optional)</mat-label>
+      <input matInput formControlName="userId" />
+    </mat-form-field>
+
+    <button mat-raised-button color="primary" type="submit">
+      Check
+    </button>
+  </form>
+
+  <div *ngIf="result !== undefined" class="result">
+    <h3>Result</h3>
+    <p>The flag is <strong>{{ result ? "ENABLED" : "DISABLED" }}</strong> for this context.</p>
+  </div>
+</mat-card>
+'
+
+# Login page
+write_file "$ROOT/frontend/src/app/pages/login/login.component.ts" '
+import { Component } from "@angular/core";
+import { FormBuilder, Validators } from "@angular/forms";
+import { ApiService } from "../../services/api.service";
+import { Router } from "@angular/router";
+import { MatSnackBar } from "@angular/material/snack-bar";
+
+@Component({
+  selector: "app-login",
+  templateUrl: "./login.component.html",
+  styleUrls: ["./login.component.scss"]
+})
+export class LoginComponent {
+  loginForm = this.fb.group({
+    username: ["", Validators.required],
+    password: ["", Validators.required]
+  });
+
+  constructor(
+    private fb: FormBuilder,
+    private api: ApiService,
+    private router: Router,
+    private snack: MatSnackBar
+  ) {}
+
+  submit() {
+    const { username, password } = this.loginForm.value;
+    this.api.login(username!, password!).subscribe({
+      next: () => this.router.navigate(["/"]),
+      error: () => this.snack.open("Invalid credentials", "Close", { duration: 3000 })
+    });
+  }
+}
+'
+
+write_file "$ROOT/frontend/src/app/pages/login/login.component.html" '
+<mat-card class="login-card">
+  <h2>Bucket – Sign In</h2>
+
+  <form [formGroup]="loginForm" (ngSubmit)="submit()">
+    <mat-form-field appearance="fill" class="full">
+      <mat-label>Username</mat-label>
+      <input matInput formControlName="username" required />
+    </mat-form-field>
+
+    <mat-form-field appearance="fill" class="full">
+      <mat-label>Password</mat-label>
+      <input matInput type="password" formControlName="password" required />
+    </mat-form-field>
+
+    <button mat-raised-button color="primary" type="submit">
+      Login
+    </button>
+  </form>
+</mat-card>
+'
+
+# Dashboard component (just a router outlet)
+write_file "$ROOT/frontend/src/app/pages/dashboard/dashboard.component.ts" '
+import { Component } from "@angular/core";
+
+@Component({
+  selector: "app-dashboard",
+  template: `<router-outlet></router-outlet>`,
+  styles: []
+})
+export class DashboardComponent {}
+'
+
+# Minimal Angular root component (generated by ng new)
+write_file "$ROOT/frontend/src/app/app.component.ts" '
+import { Component } from "@angular/core";
+
+@Component({
+  selector: "app-root",
+  template: "<router-outlet></router-outlet>"
+})
+export class AppComponent {}
+'
+
+# Additional files that Angular expects (auto‑generated on first `npm ci`)
+# – we create empty placeholders; the real content will be fetched from npm.
+write_file "$ROOT/frontend/package.json" '{
+  "name": "bucket-admin",
+  "version": "0.0.0",
+  "private": true,
+  "scripts": {
+    "ng": "ng",
+    "start": "ng serve",
+    "build": "ng build",
+    "watch": "ng build --watch --configuration development",
+    "test": "ng test"
+  },
+  "dependencies": {
+    "@angular/animations": "~17.0.0",
+    "@angular/common": "~17.0.0",
+    "@angular/compiler": "~17.0.0",
+    "@angular/core": "~17.0.0",
+    "@angular/forms": "~17.0.0",
+    "@angular/platform-browser": "~17.0.0",
+    "@angular/platform-browser-dynamic": "~17.0.0",
+    "@angular/router": "~17.0.0",
+    "@angular/material": "^17.2.0",
+    "rxjs": "~7.8.0",
+    "tslib": "^2.6.2",
+    "zone.js": "~0.14.6"
+  },
+  "devDependencies": {
+    "@angular-devkit/build-angular": "~17.0.0",
+    "@angular/cli": "~17.0.0",
+    "@angular/compiler-cli": "~17.0.0",
+    "@types/jasmine": "~5.1.0",
+    "jasmine-core": "~5.1.0",
+    "karma": "~7.1.0",
+    "karma-chrome-launcher": "~3.2.0",
+    "karma-coverage": "~2.2.0",
+    "karma-jasmine": "~5.1.0",
+    "karma-jasmine-html-reporter": "~2.1.0",
+    "typescript": "~5.4.0"
+  }
+}
+'
+
+write_file "$ROOT/frontend/tsconfig.json" '{
+  "compileOnSave": false,
+  "compilerOptions": {
+    "baseUrl": "./",
+    "outDir": "./dist/out-tsc",
+    "sourceMap": true,
+    "declaration": false,
+    "downlevelIteration": true,
+    "experimentalDecorators": true,
+    "moduleResolution": "node",
+    "importHelpers": true,
+    "target": "es2022",
+    "module": "es2020",
+    "lib": [
+      "es2022",
+      "dom"
+    ]
+  }
+}
+'
+
+write_file "$ROOT/frontend/tsconfig.app.json" '{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "./out-tsc/app",
+    "types": []
+  },
+  "files": [
+    "src/main.ts",
+    "src/polyfills.ts"
+  ],
+  "include": [
+    "src/**/*.d.ts"
+  ]
+}
+'
+
+write_file "$ROOT/frontend/angular.json" '{
+  "$schema": "./node_modules/@angular/cli/lib/config/schema.json",
+  "version": 1,
+  "newProjectRoot": "projects",
+  "projects": {
+    "bucket-admin": {
+      "projectType": "application",
+      "schematics": {},
+      "root": "",
+      "sourceRoot": "src",
+      "prefix": "app",
+      "architect": {
+        "build": {
+          "builder": "@angular-devkit/build-angular:browser",
+          "options": {
+            "outputPath": "dist/bucket-admin",
+            "index": "src/index.html",
+            "main": "src/main.ts",
+            "polyfills": "src/polyfills.ts",
+            "tsConfig": "tsconfig.app.json",
+            "assets": [
+              "src/favicon.ico",
+              "src/assets"
+            ],
+            "styles": [
+              "src/styles.scss"
+            ],
+            "scripts": []
+          },
+          "configurations": {
+            "production": {
+              "fileReplacements": [
+                {
+                  "replace": "src/environments/environment.ts",
+                  "with": "src/environments/environment.prod.ts"
+                }
+              ],
+              "optimization": true,
+              "outputHashing": "all",
+              "sourceMap": false,
+              "namedChunks": false,
+              "extractLicenses": true,
+              "vendorChunk": false,
+              "buildOptimizer": true,
+              "budgets": [
+                {
+                  "type": "initial",
+                  "maximumWarning": "2mb",
+                  "maximumError": "5mb"
+                }
+              ]
+            },
+            "development": {
+              "buildOptimizer": false,
+              "optimization": false,
+              "vendorChunk": true,
+              "extractLicenses": false,
+              "sourceMap": true,
+              "namedChunks": true
+            }
+          },
+          "defaultConfiguration": "development"
+        },
+        "serve": {
+          "builder": "@angular-devkit/build-angular:dev-server",
+          "configurations": {
+            "production": {
+              "browserTarget": "bucket-admin:build:production"
+            },
+            "development": {
+              "browserTarget": "bucket-admin:build:development"
+            }
+          },
+          "defaultConfiguration": "development"
+        },
+        "test": {
+          "builder": "@angular-devkit/build-angular:karma",
+          "options": {
+            "main": "src/test.ts",
+            "polyfills": "src/polyfills.ts",
+            "tsConfig": "tsconfig.spec.json",
+            "karmaConfig": "karma.conf.js",
+            "assets": [
+              "src/favicon.ico",
+              "src/assets"
+            ],
+            "styles": [
+              "src/styles.scss"
+            ],
+            "scripts": []
+          }
+        }
+      }
+    }
+  },
+  "defaultProject": "bucket-admin"
+}
+'
+
+# -------------------------------------------------
+# 5️⃣  CLIENT SDK MODULE (Java)
+# -------------------------------------------------
+write_file "$ROOT/client/build.gradle.kts" '
+plugins {
+    kotlin("jvm") version "1.9.23"
+    `java-library`
+}
+
+group = "com.example.bucket"
+version = "0.0.1"
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation("org.springframework.boot:spring-boot-starter-webflux")
+    implementation("com.fasterxml.jackson.module:jackson-module-kotlin")
+    implementation("org.slf4j:slf4j-api:2.0.13")
+    testImplementation("org.junit.jupiter:junit-jupiter:${property("junitJupiterVersion")}")
+}
+'
+
+write_file "$ROOT/client/src/main/kotlin/com/example/bucket/client/BucketClient.kt" '
+package com.example.bucket.client
+
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties
+import com.fasterxml.jackson.databind.ObjectMapper
+import org.slf4j.LoggerFactory
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.time.Duration
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Tiny blocking client that talks to the Bucket /api/flags/eval endpoint.
+ * Example usage:
+ *
+ *   val client = BucketClient("http://localhost:8080", "jwt‑token")
+ *   val enabled = client.isEnabled("new-ui", userId = "alice")
+ */
+class BucketClient(
+    private val baseUrl: String,
+    private val jwtToken: String,
+    private val refreshPeriod: Duration = Duration.ofMinutes(5)
+) {
+    private val http = HttpClient.newHttpClient()
+    private val mapper = ObjectMapper()
+    private val cache = ConcurrentHashMap<String, CachedFlag>()
+    private val logger = LoggerFactory.getLogger(BucketClient::class.java)
+
+    fun isEnabled(flagName: String, userId: String? = null): Boolean {
+        val cacheKey = "\$flagName|\${userId ?: ""}"
+        val now = System.currentTimeMillis()
+        val cached = cache[cacheKey]
+
+        if (cached != null && now - cached.timestamp < refreshPeriod.toMillis()) {
+            return cached.enabled
+        }
+
+        // Call backend
+        val uri = URI.create("\$baseUrl/api/flags/eval?name=\$flagName\${userId?.let { "&userId=\$it" } ?: ""}")
+        val request = HttpRequest.newBuilder(uri)
+            .header("Authorization", "Bearer \$jwtToken")
+            .GET()
+            .build()
+
+        return try {
+            val resp = http.send(request, HttpResponse.BodyHandlers.ofString())
+            if (resp.statusCode() != 200) {
+                logger.warn("Bucket returned \${resp.statusCode()}, treating flag \$flagName as disabled")
+                false
+            } else {
+                val body = mapper.readValue(resp.body(), EvalResponse::class.java)
+                cache[cacheKey] = CachedFlag(body.enabled, now)
+                body.enabled
+            }
+        } catch (e: Exception) {
+            logger.error("Error contacting Bucket for flag \$flagName", e)
+            false
+        }
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    data class EvalResponse(val name: String, val enabled: Boolean)
+
+    private data class CachedFlag(val enabled: Boolean, val timestamp: Long)
+}
+'
+
+# -------------------------------------------------
+# 6️⃣  FINISH & ZIP
+# -------------------------------------------------
+cd "$ROOT"
+# Go back to the directory that contains the project folder
+cd ..
+# Create zip (the -r flag adds all files recursively)
+zip -r bucket.zip "$ROOT"
+
+echo "✅  Project created and packaged as bucket.zip"
